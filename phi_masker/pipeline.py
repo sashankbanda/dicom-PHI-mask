@@ -1,169 +1,194 @@
+# phi_masker/pipeline.py
 """
-pipeline.py
+High-level PHI masking pipeline.
 
-Main DICOM PHI masking pipeline.
-Detects burnt-in text, matches PHI fields, builds pixel-accurate masks,
-fills masked areas, and returns updated DICOM with audit + debug outputs.
+process_dicom(path, *, preview=True, use_paddle=True, use_tesseract=True)
+
+Steps:
+ 1. Load DICOM (dicom_io.load_dicom)
+ 2. Extract float32 image + cfg (dicom_io.extract_pixels)
+ 3. Prepare uint8 working image for OCR (preprocess.prepare_working_image)
+ 4. Run detectors and fuse results (detectors.detect_all)
+ 5. Build pixel-accurate stroke masks for each detection (stroke_mask.build_mask)
+ 6. Find PHI regions via matcher.find_phi_regions
+ 7. Merge region masks into final mask (mask_merge.merge_regions)
+ 8. Fill masked pixels using local median (inpaint.fill_inpaint.apply_fill)
+ 9. Restore pixels to original dtype (dicom_io.restore_pixels)
+10. Update ds.PixelData (dicom_io.set_pixeldata)
+11. Create JPG preview bytes and audit log entry
+
+Returns:
+    (dataset_or_none, meta_dict)
 """
 from __future__ import annotations
 
+from typing import Tuple, Dict, Optional, List
 import io
-from pathlib import Path
-from typing import Tuple, Dict, Optional
-import numpy as np
-import cv2
-import pydicom
-from pydicom.dataset import Dataset
+import logging
 
-# local imports
+import numpy as np
+import pydicom
+
 from . import dicom_io
 from . import preprocess
-from .detectors import paddle_detector, tesseract_detector
+from .detectors import detect_all
 from . import stroke_mask
 from . import matcher
 from . import mask_merge
 from .inpaint import fill_inpaint
 from .tools import audit_logger
-from .tools import debug_viz
+
+_logger = logging.getLogger("pipeline")
 
 
-def process_dicom(path: str) -> Tuple[Optional[Dataset], Dict]:
-    meta = {"file": path}
+def _make_jpg_preview_bytes(img: np.ndarray) -> Optional[bytes]:
+    """Encode uint8 image to JPEG bytes for preview (grayscale or color)."""
+    try:
+        import cv2
+        if img is None:
+            return None
+        # if grayscale, cv2.imencode accepts single-channel
+        ok, buf = cv2.imencode(".jpg", img)
+        if ok:
+            return buf.tobytes()
+    except Exception:
+        _logger.debug("Failed to create preview JPEG", exc_info=True)
+    return None
 
-    # debug output folder
-    debug_dir = Path("debug") / Path(path).stem
-    debug_dir.mkdir(parents=True, exist_ok=True)
-    meta["debug_dir"] = str(debug_dir)
 
+def process_dicom(path: str, *, preview: bool = True, use_paddle: bool = True, use_tesseract: bool = True) -> Tuple[Optional[pydicom.dataset.Dataset], Dict]:
+    """
+    Process a single DICOM file and remove burnt-in PHI.
+
+    Returns:
+        (dataset_or_none, meta)
+    """
+    meta: Dict = {"file": path, "message": None}
     ds = dicom_io.load_dicom(path)
     if ds is None:
         meta["message"] = "Failed to load DICOM"
         return None, meta
 
-    # extract working image
-    pixel_arr, cfg = dicom_io.extract_pixels(ds)
-    original_uint8 = preprocess.prepare_working_image(pixel_arr)
-
-    # -------------------------------------------------
-    # 1. multi-detector OCR
-    # -------------------------------------------------
-    detections = []
-
-    # PaddleOCR
     try:
-        dp = paddle_detector.detect(original_uint8)
-        detections.extend(dp)
-    except Exception:
-        pass
+        float_img, cfg = dicom_io.extract_pixels(ds)
+    except Exception as e:
+        _logger.exception("Failed to extract pixels")
+        meta["message"] = f"Pixel extraction failed: {e}"
+        return None, meta
 
-    # Tesseract fallback
     try:
-        dt = tesseract_detector.detect(original_uint8)
-        detections.extend(dt)
-    except Exception:
-        pass
+        working = preprocess.prepare_working_image(float_img, cfg, enhance=True)
+    except Exception as e:
+        _logger.exception("Failed to prepare working image")
+        meta["message"] = f"Preprocess failed: {e}"
+        return None, meta
 
-    if len(detections) == 0:
+    # Run detectors (fused)
+    try:
+        detections = detect_all(working, use_paddle=use_paddle, use_tesseract=use_tesseract)
+    except Exception as e:
+        _logger.exception("Detection step failed")
+        detections = []
+
+    if not detections:
+        # nothing to redact
         meta["message"] = "No text detected"
+        # still create preview if requested
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(working)
         return ds, meta
 
-    # DEBUG
-    try:
-        debug_viz.save_boxes(original_uint8, detections, debug_dir / "ocr_boxes.jpg")
-    except Exception:
-        pass
-
-    # -------------------------------------------------
-    # 2. Stroke masks for each detected word
-    # -------------------------------------------------
-    stroke_masks = []
+    # Build stroke masks per detection
+    stroke_masks: List[Dict] = []
     for det in detections:
-        m = stroke_mask.build_mask(original_uint8, det)
-        if m is not None:
-            stroke_masks.append({
-                "mask": m,
-                "box": det["box"],
-                "text": det.get("text", "")
-            })
+        try:
+            mask = stroke_mask.build_mask(working, det)
+            if mask is None:
+                continue
+            stroke_masks.append({"mask": mask, "box": det.get("box"), "text": det.get("text", "")})
+        except Exception:
+            _logger.exception("Failed to build stroke mask for detection; skipping")
 
     if not stroke_masks:
-        meta["message"] = "No stroke masks produced"
+        meta["message"] = "No stroke masks generated"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(working)
         return ds, meta
 
-    # DEBUG: combined stroke mask
+    # Find PHI regions (label + value grouping)
     try:
-        combined = np.zeros_like(original_uint8)
-        for sm in stroke_masks:
-            combined = np.maximum(combined, sm["mask"])
-        debug_viz.save_mask(combined, debug_dir / "stroke_masks.png")
-    except Exception:
-        pass
-
-    # -------------------------------------------------
-    # 3. Matcher: find PHI label+value regions
-    # -------------------------------------------------
-    phi_regions = matcher.find_phi_regions(stroke_masks)
+        phi_regions = matcher.find_phi_regions(stroke_masks)
+    except Exception as e:
+        _logger.exception("Matcher failed")
+        meta["message"] = f"Matcher error: {e}"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(working)
+        return ds, meta
 
     if not phi_regions:
         meta["message"] = "No PHI found"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(working)
         return ds, meta
 
-    # DEBUG: region drawing
+    # Merge masks
     try:
-        debug_viz.save_regions(original_uint8, phi_regions, debug_dir / "phi_regions.png")
-    except Exception:
-        pass
+        final_mask = mask_merge.merge_regions(working, phi_regions)
+    except Exception as e:
+        _logger.exception("Mask merging failed")
+        meta["message"] = f"Mask merge failed: {e}"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(working)
+        return ds, meta
 
-    # -------------------------------------------------
-    # 4. Merge region masks
-    # -------------------------------------------------
-    final_mask, debug_overlay = mask_merge.merge_regions(
-        original_uint8,
-        phi_regions,
-        return_debug=True
-    )
+    if final_mask is None or final_mask.sum() == 0:
+        meta["message"] = "No mask generated"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(working)
+        return ds, meta
 
-    # DEBUG: final mask + overlay
+    # Apply conservative inpainting / fill
     try:
-        debug_viz.save_mask(final_mask, debug_dir / "final_mask.png")
-        if debug_overlay is not None:
-            cv2.imwrite(str(debug_dir / "final_mask_overlay.jpg"), debug_overlay)
-    except Exception:
-        pass
+        filled = fill_inpaint.apply_fill(working, final_mask, border=4)
+    except Exception as e:
+        _logger.exception("Inpaint/fill failed")
+        meta["message"] = f"Inpaint failed: {e}"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(working)
+        return ds, meta
 
-    # -------------------------------------------------
-    # 5. Fill masked areas (conservative fill)
-    # -------------------------------------------------
-    masked_img = fill_inpaint.apply_fill(original_uint8, final_mask)
-
-    # DEBUG: masked output
+    # Restore to original dtype and write back to dataset
     try:
-        cv2.imwrite(str(debug_dir / "final_masked_preview.jpg"), masked_img)
+        final_pixels = dicom_io.restore_pixels(filled, cfg)
+    except Exception as e:
+        _logger.exception("Restore pixels failed")
+        meta["message"] = f"Restore failed: {e}"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(filled)
+        return ds, meta
+
+    try:
+        # If shapes mismatch, attempt to handle common single-frame case
+        # Many DICOMs expect pixel array shaped like cfg['shape'].
+        # dicom_io.set_pixeldata performs minimal checks.
+        dicom_io.set_pixeldata(ds, final_pixels)
+    except Exception as e:
+        _logger.exception("Failed to set PixelData on dataset")
+        meta["message"] = f"Failed to update PixelData: {e}"
+        if preview:
+            meta["preview_bytes"] = _make_jpg_preview_bytes(filled)
+        return None, meta
+
+    # Make preview
+    if preview:
+        meta["preview_bytes"] = _make_jpg_preview_bytes(filled)
+
+    meta["message"] = "Success"
+
+    # Audit log (safe values)
+    try:
+        audit_logger.log(meta, phi_regions)
     except Exception:
-        pass
-
-    # -------------------------------------------------
-    # 6. Convert back to DICOM scale
-    # -------------------------------------------------
-    final_pixels = dicom_io.restore_pixels(masked_img, cfg)
-    ds.PixelData = final_pixels.tobytes()
-
-    # preview for run.py
-    meta["preview_bytes"] = _make_jpg_preview(masked_img)
-
-    # -------------------------------------------------
-    # 7. Audit logging
-    # -------------------------------------------------
-    audit_logger.log(meta, phi_regions)
+        _logger.exception("Audit logging failed")
 
     return ds, meta
-
-
-def _make_jpg_preview(img: np.ndarray) -> Optional[bytes]:
-    try:
-        ok, buf = cv2.imencode(".jpg", img)
-        if ok:
-            return buf.tobytes()
-        return None
-    except Exception:
-        return None

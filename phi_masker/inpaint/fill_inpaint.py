@@ -1,94 +1,93 @@
+# phi_masker/inpaint/fill_inpaint.py
 """
-fill_inpaint.py
+Local-median inpainting (safe mode).
 
-Simple, conservative masking strategy: fill masked pixels with the
-local median intensity computed from a narrow border around each
-connected masked region. This keeps the fill visually consistent
-without applying complex inpainting.
+Design:
+- No deep models.
+- No Telea/NSS smoothing that creates dark haloes.
+- Purely local statistics: for each connected mask region, fill with the
+  median of a tight border ring.
+- Clean and stable for radiology images.
+- Handles grayscale or BGR images.
 
-This is intentionally conservative and safe for medical images.
+Returns a uint8 image same shape as the input.
 """
+
 from __future__ import annotations
-
+from typing import Optional
 import numpy as np
 import cv2
-from typing import Optional
 
 
-def apply_fill(img: np.ndarray, mask: np.ndarray, border_width: int = 5) -> np.ndarray:
-    """Fill masked pixels in `img` using local median from the border.
+def apply_fill(img: np.ndarray, mask: np.ndarray, border: int = 4) -> np.ndarray:
+    """
+    Fill masked pixels in `img` using local median of the neighborhood.
 
     Args:
-        img: uint8 HxW or HxWx3 image
-        mask: HxW binary mask (0/1 or 0/255). Areas with mask>0 will be filled.
-        border_width: width in pixels of the border ring used to compute median value.
+        img: uint8 image (H x W or H x W x 3)
+        mask: binary mask H x W (0/1 or 0/255)
+        border: pixels around each component to sample from
 
     Returns:
-        filled image (same dtype and shape as input)
+        filled (same type/shape as img)
     """
     if img is None or mask is None:
         raise ValueError("img and mask required")
 
-    # Normalize mask to 0/1 uint8
-    m = mask.copy()
-    if m.dtype != np.uint8:
-        m = (m > 0).astype(np.uint8)
-    else:
-        m = (m > 0).astype(np.uint8)
-
+    # Normalize mask to 0/1
+    m = (mask > 0).astype(np.uint8)
     if m.sum() == 0:
         return img
 
-    # Ensure 3-channel image for uniform handling
-    gray_in = False
+    # Work in color form internally
+    gray_input = False
     if img.ndim == 2:
-        img_color = np.stack([img, img, img], axis=-1)
-        gray_in = True
+        gray_input = True
+        base = np.stack([img, img, img], axis=-1)
     else:
-        img_color = img.copy()
+        base = img.copy()
 
     H, W = m.shape
+    out = base.copy()
 
-    # Label connected components in mask
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(m.astype('uint8'), connectivity=8)
-
-    out = img_color.copy()
+    # Connected components
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
 
     for lbl in range(1, num_labels):
-        comp_mask = (labels == lbl).astype('uint8')
+        comp = (labels == lbl).astype(np.uint8)
 
-        # create border ring by dilating comp_mask then subtracting eroded mask
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (border_width*2+1, border_width*2+1))
-        dil = cv2.dilate(comp_mask, kernel, iterations=1)
-        er = cv2.erode(comp_mask, kernel, iterations=1)
-        ring = (dil - er).astype(bool)
+        # dilate + erode to form border ring
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (border*2+1, border*2+1))
 
-        # if ring empty (very small region), expand with a small dilate
-        if not ring.any():
-            ring = cv2.dilate(comp_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3)), iterations=1).astype(bool)
-            ring = np.logical_and(ring, np.logical_not(comp_mask.astype(bool)))
+        try:
+            dil = cv2.dilate(comp, k, iterations=1)
+            er = cv2.erode(comp, k, iterations=1)
+        except Exception:
+            # fallback small kernel
+            k2 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3))
+            dil = cv2.dilate(comp, k2, iterations=1)
+            er = cv2.erode(comp, k2, iterations=1)
 
-        # sample pixels in the ring
+        ring = np.logical_and(dil.astype(bool), np.logical_not(er.astype(bool)))
+
         ring_idx = np.where(ring)
         if ring_idx[0].size == 0:
-            # fallback: use global median excluding masked area
-            sample = out[~m.astype(bool)]
-            if sample.size == 0:
-                fill_val = [0,0,0]
+            # global fallback: median from all non-masked pixels
+            safe_pixels = base[(m == 0)]
+            if safe_pixels.size == 0:
+                fill_val = np.array([0,0,0], dtype=np.uint8)
             else:
-                fill_val = np.median(sample.reshape(-1,3), axis=0)
+                fill_val = np.median(safe_pixels.reshape(-1,3), axis=0).astype(np.uint8)
         else:
-            sample = out[ring_idx]
-            fill_val = np.median(sample.reshape(-1,3), axis=0)
+            samples = base[ring_idx]
+            fill_val = np.median(samples.reshape(-1,3), axis=0).astype(np.uint8)
 
-        fill_val = np.clip(fill_val, 0, 255).astype(np.uint8)
-
-        # apply fill to the component area
-        comp_idx = np.where(comp_mask.astype(bool))
+        # Apply fill
+        comp_idx = np.where(comp)
         out[comp_idx] = fill_val
 
-    if gray_in:
-        # convert back to grayscale by taking luminance approximation
+    # Convert back to grayscale if needed
+    if gray_input:
         out_gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
         return out_gray
 
