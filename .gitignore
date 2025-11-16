@@ -1,0 +1,7 @@
+# Ignore contents of these folders
+input_dicoms/**
+output_dicoms/**
+
+# But keep the folders themselves
+!input_dicoms/
+!output_dicoms/

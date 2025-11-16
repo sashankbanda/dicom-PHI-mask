@@ -2,7 +2,7 @@
 audit_logger.py
 
 Logs which regions were masked. Removes any fields that cannot
-be serialized (such as bytes).
+be serialized (such as bytes). Writes one JSON object per line.
 """
 
 from __future__ import annotations
@@ -18,32 +18,43 @@ AUDIT_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = AUDIT_DIR / "audit_log.jsonl"
 
 
-def log(meta: Dict[str, Any], phi_regions: List[Dict[str, Any]]):
-    # Clean meta (remove non-serializable fields)
-    safe_meta = {}
-    for k, v in meta.items():
-        if isinstance(v, (str, int, float, bool, list, dict, type(None))):
-            safe_meta[k] = v
-        # drop bytes fields such as preview
-        elif isinstance(v, bytes):
+def _safe_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a JSON-serializable subset of meta (drop bytes etc.)."""
+    safe = {}
+    for k, v in (meta or {}).items():
+        if v is None:
+            safe[k] = None
+        elif isinstance(v, (str, int, float, bool)):
+            safe[k] = v
+        elif isinstance(v, (list, dict)):
+            try:
+                json.dumps(v)
+                safe[k] = v
+            except Exception:
+                # skip non-serializable list/dict content
+                continue
+        else:
+            # drop bytes, numpy arrays, and other binary objects
             continue
+    return safe
 
+
+def log(meta: Dict[str, Any], phi_regions: List[Dict[str, Any]]):
+    """Append a JSON line summarizing masked regions."""
     entry = {
-        "time": datetime.now().isoformat(),
-        "file": safe_meta.get("file"),
-        "message": safe_meta.get("message"),
+        "time": datetime.utcnow().isoformat() + "Z",
+        "meta": _safe_meta(meta),
         "regions": []
     }
 
-    # Add PHI regions summary
-    for r in phi_regions:
+    for r in (phi_regions or []):
+        # keep the summary small and serializable
         entry["regions"].append({
             "label": r.get("label"),
-            "text": r.get("text"),
-            "box": r.get("box")
+            "words": [w.get("text") for w in r.get("words", [])],
+            # box not included here to keep logs compact — can add if needed
         })
 
-    # Write to audit log file
     with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 

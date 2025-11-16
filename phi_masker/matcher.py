@@ -1,177 +1,267 @@
-# label + value grouping logic
 """
 matcher.py
 
-Takes stroke-mask detections and OCR outputs and decides which
-regions contain PHI. It loads PHI keywords and groups label + value
-words based on horizontal alignment and proximity.
+Fuzzy PHI label–value grouping.
 
-Input to matcher:
+Input:
     stroke_masks = [
         {
-            'mask': binary_mask (H x W),
-            'box': [(x1,y1),(x2,y2),(x3,y3),(x4,y4)],
-            'text': 'Name'
+            "mask": np.ndarray (HxW, uint8),
+            "box": 4-point polygon,
+            "text": "Patient",
         },
         ...
     ]
 
 Output:
-    phi_regions = [
+    regions = [
         {
-            'merged_mask': binary_mask,
-            'words': [list of word entries],
-            'label': 'name'
-        }
+            "label": "patientid",
+            "words": [ word_dicts... ],
+            "merged_mask": np.ndarray (HxW, uint8),
+        },
+        ...
     ]
-This is one of the core brains of the PHI masking pipeline.
-It now correctly:
-
-loads your PHI keyword list
-
-normalizes text
-
-identifies label words
-
-groups neighboring value words
-
-merges their masks
-
-outputs clean PHI regions for masking
 """
+
 from __future__ import annotations
 
-import yaml
-import numpy as np
-from pathlib import Path
-from typing import List, Dict, Any
 import re
-import logging
+import numpy as np
+from typing import List, Dict, Any
+import difflib
 
-_logger = logging.getLogger("matcher")
+# try fuzzy library
+try:
+    from rapidfuzz import fuzz
+    _HAS_RAPIDFUZZ = True
+except Exception:
+    _HAS_RAPIDFUZZ = False
 
-# ------------------------------------------------------------
-# Load PHI keywords
-# ------------------------------------------------------------
-KEYWORDS = set()
 
-_keywords_path = Path(__file__).resolve().parent.parent / "config" / "phi_keywords.yaml"
-if _keywords_path.exists():
-    try:
-        data = yaml.safe_load(_keywords_path.read_text())
-        for k in data.get("keywords", []):
-            KEYWORDS.add(k.strip().lower())
-    except Exception as e:
-        _logger.warning(f"Failed to load PHI keywords: {e}")
+# ============================================================
+# Load PHI keywords from config/phi_keywords.yaml
+# ============================================================
+
+import yaml
+from pathlib import Path
+
+CONFIG_PATH = Path("config/phi_keywords.yaml")
+if CONFIG_PATH.exists():
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        RAW_KEYWORDS = yaml.safe_load(f)
 else:
-    _logger.warning("phi_keywords.yaml not found — matcher will mask nothing.")
+    RAW_KEYWORDS = []  # fallback
 
-# regex helpers
-_date_re = re.compile(r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b")
-_id_re = re.compile(r"\b[A-Za-z0-9]{4,}\b")
 
-# ------------------------------------------------------------
-# Utility functions
-# ------------------------------------------------------------
-def _box_to_xyxy(box: List[Any]):
+# Normalize YAML:
+# Convert list of strings or {label: ""} into a flat set of canonical labels.
+CANONICAL = []
+
+for item in RAW_KEYWORDS:
+    if isinstance(item, str):
+        CANONICAL.append(item.lower().strip())
+    elif isinstance(item, dict):
+        for k in item.keys():
+            CANONICAL.append(k.lower().strip())
+
+CANONICAL = list(sorted(set(CANONICAL)))
+
+# manually-add synonyms (these greatly improve real-world accuracy)
+_MANUAL_SYNONYMS = {
+    "patientid": ["pid", "ptid", "patient id", "pat id", "patient#"],
+    "name": ["pt name", "patient name", "nm", "nm:", "fullname"],
+    "dob": ["date of birth", "d.o.b", "birthdate"],
+    "sex": ["gender"],
+    "age": ["patient age"],
+    "accession": ["acc", "accno", "accession no", "accession number"],
+    "studyid": ["study id", "study number"],
+    "mrn": ["medical record", "mr#", "record number"],
+}
+
+# build flattened fuzzy lookup
+FUZZY_LOOKUP = {}
+
+for key in CANONICAL:
+    FUZZY_LOOKUP.setdefault(key, []).append(key)
+
+for k, syns in _MANUAL_SYNONYMS.items():
+    for s in syns:
+        FUZZY_LOOKUP.setdefault(k, []).append(s.lower())
+
+
+# ============================================================
+# Helpers
+# ============================================================
+
+def _clean_text(s: str) -> str:
+    s = s.lower()
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return s.strip()
+
+
+def _fuzzy_score(a: str, b: str) -> int:
+    if _HAS_RAPIDFUZZ:
+        return fuzz.token_set_ratio(a, b)
+    else:
+        return int(difflib.SequenceMatcher(None, a, b).ratio() * 100)
+
+
+FUZZY_THRESHOLD = 80  # adjust depending on your OCR quality
+
+
+def _match_keyword(word: str) -> str | None:
+    """Return canonical label if word fuzzily matches."""
+    w = _clean_text(word)
+    if not w:
+        return None
+
+    best_label = None
+    best_score = 0
+
+    for label, variants in FUZZY_LOOKUP.items():
+        for v in variants:
+            sc = _fuzzy_score(w, v)
+            if sc > best_score and sc >= FUZZY_THRESHOLD:
+                best_score = sc
+                best_label = label
+
+    return best_label
+
+
+def _xy_from_box(box):
+    """Convert 4-point polygon box → simple bbox (x1,y1,x2,y2)."""
     xs = [p[0] for p in box]
     ys = [p[1] for p in box]
-    return min(xs), min(ys), max(xs), max(ys)
+    return float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))
 
 
-def _on_same_line(b1, b2, y_tol=0.6):
-    _, y1_top, _, y1_bot = b1
-    _, y2_top, _, y2_bot = b2
-    h1 = y1_bot - y1_top + 1
-    h2 = y2_bot - y2_top + 1
+def _on_same_line(b1, b2, y_tol=0.6) -> bool:
+    """Check if two words are roughly on the same text line."""
+    _, y1a, _, y1b = b1
+    _, y2a, _, y2b = b2
+    h1 = y1b - y1a
+    h2 = y2b - y2a
 
-    # y-overlap ratio
-    y_overlap = min(y1_bot, y2_bot) - max(y1_top, y2_top)
-    if y_overlap <= 0:
+    overlap = min(y1b, y2b) - max(y1a, y2a)
+    return overlap > y_tol * min(h1, h2)
+
+
+def _close_x(b1, b2, max_gap=80) -> bool:
+    """Check if b2 is to the right of b1 with small gap."""
+    x1a, _, x1b, _ = b1
+    x2a, _, _, _ = b2
+    return 0 <= (x2a - x1b) <= max_gap
+
+
+def _mask_union(mask_list: List[np.ndarray]) -> np.ndarray:
+    if not mask_list:
+        return None
+    out = np.zeros_like(mask_list[0], dtype=np.uint8)
+    for m in mask_list:
+        out = np.logical_or(out, m)
+    return (out * 255).astype(np.uint8)
+
+
+def _is_value_text(s: str) -> bool:
+    """Rough heuristic for value: numbers, dates, mixed tokens."""
+    s = s.strip()
+    if not s:
         return False
+    # looks like date
+    if re.match(r"\d{1,4}[-/]\d{1,2}[-/]\d{1,4}", s):
+        return True
+    # mostly digits
+    if sum(c.isdigit() for c in s) >= max(3, len(s)//2):
+        return True
+    return False
 
-    return y_overlap > y_tol * min(h1, h2)
 
+# ============================================================
+# Main API
+# ============================================================
 
-def _close_x(b1, b2, max_gap=60):
-    x1_left, _, x1_right, _ = b1
-    x2_left, _, x2_right, _ = b2
-    # b2 is right of b1 or vice versa
-    gap1 = x2_left - x1_right
-    gap2 = x1_left - x2_right
-    gap = min(abs(gap1), abs(gap2))
-    return gap < max_gap
-
-# ------------------------------------------------------------
-# Main logic
-# ------------------------------------------------------------
-def find_phi_regions(stroke_masks: List[Dict[str, Any]]):
+def find_phi_regions(stroke_masks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Given stroke-level detections, determine which regions contain PHI.
+    Input: stroke_masks = [{mask, box, text}, ...]
+    Output: list of region dicts:
+        {
+            "label": canonical_label,
+            "words": [word_dicts...],
+            "merged_mask": NP array
+        }
     """
-    phi_regions = []
 
-    # normalize entries
-    words = []
-    for wm in stroke_masks:
-        text = (wm.get("text") or "").strip().lower()
-        if not text:
+    # Step 1: annotate each with canonical label guess
+    for w in stroke_masks:
+        w["clean"] = _clean_text(w["text"])
+        w["label_guess"] = _match_keyword(w["clean"])
+        w["bbox"] = _xy_from_box(w["box"])
+
+    # Step 2: First pass — build regions starting from label words
+    regions = []
+
+    for w in stroke_masks:
+        if not w["label_guess"]:
             continue
-        box_xyxy = _box_to_xyxy(wm.get("box"))
-        words.append({"mask": wm["mask"], "box": box_xyxy, "text": text})
 
-    if not words:
+        label = w["label_guess"]
+        region_words = [w]
+
+        # Try to attach value word to the right, same line
+        for other in stroke_masks:
+            if other is w:
+                continue
+            if _on_same_line(w["bbox"], other["bbox"]) and _close_x(w["bbox"], other["bbox"]):
+                # must look like value
+                if not other["label_guess"] and _is_value_text(other["text"]):
+                    region_words.append(other)
+
+        merged = _mask_union([x["mask"] for x in region_words])
+
+        regions.append({
+            "label": label,
+            "words": region_words,
+            "merged_mask": merged
+        })
+
+    if not regions:
         return []
 
-    # find label words
-    label_words = []
-    for w in words:
-        t = w["text"]
-        # exact match or keyword present in text
-        if t in KEYWORDS or any(k in t for k in KEYWORDS):
-            label_words.append(w)
+    # Step 3: second pass — attach orphan values near existing regions
+    # (e.g. OCR splits: "DOB" on left, "01/02/2001" on bottom-right)
+    for w in stroke_masks:
+        if w["label_guess"]:
+            continue
+        if not _is_value_text(w["text"]):
             continue
 
-        # date / id pattern catchers
-        if _date_re.search(t) or _id_re.search(t):
-            label_words.append(w)
-            continue
+        for reg in regions:
+            # if w close to any word in region vertically/horizontally, merge it
+            for rw in reg["words"]:
+                if _on_same_line(w["bbox"], rw["bbox"]) or _close_x(rw["bbox"], w["bbox"], max_gap=120):
+                    reg["words"].append(w)
+                    reg["merged_mask"] = _mask_union([x["mask"] for x in reg["words"]])
+                    break
 
-    if not label_words:
-        return []
-
+    # Step 4: merge overlapping regions (labels close to each other)
+    out = []
     used = set()
 
-    for label in label_words:
-        if id(label) in used:
+    for i, r in enumerate(regions):
+        if i in used:
             continue
-
-        # group candidate
-        group = [label]
-        lx1, ly1, lx2, ly2 = label["box"]
-
-        # find neighbors on same line and close in x
-        for w in words:
-            if w is label:
+        merged_region = r
+        for j, r2 in enumerate(regions):
+            if i == j or j in used:
                 continue
-            if id(w) in used:
-                continue
+            # simple overlap check between bounding boxes of merged masks
+            m1 = merged_region["merged_mask"]
+            m2 = r2["merged_mask"]
+            if np.logical_and(m1, m2).any():
+                merged_region["words"].extend(r2["words"])
+                merged_region["merged_mask"] = _mask_union([m1, m2])
+                used.add(j)
+        out.append(merged_region)
 
-            if _on_same_line(label["box"], w["box"]) and _close_x(label["box"], w["box"]):
-                group.append(w)
-                used.add(id(w))
-
-        used.add(id(label))
-
-        # merge masks
-        merged = None
-        for g in group:
-            m = g["mask"]
-            if merged is None:
-                merged = m.copy()
-            else:
-                merged = np.logical_or(merged, m)
-
-        phi_regions.append({"merged_mask": merged.astype(np.uint8), "words": group, "label": label["text"]})
-
-    return phi_regions
+    return out

@@ -44,7 +44,7 @@ def _init_engine(lang: str = "en"):
         _OCR_ENGINE = PaddleOCR(
             lang=lang,
             use_gpu=False,
-            use_angle_cls=False,          # deprecated, keeping off
+            use_angle_cls=False,          # deprecated, keep off
             use_textline_orientation=False
         )
     except Exception as e:
@@ -76,8 +76,9 @@ def detect(img: np.ndarray) -> List[Dict[str, Any]]:
 
     # Run OCR
     try:
-        result = ocr.ocr(img_bgr, cls=False)  # DO NOT ENABLE CLS
-    except Exception as e:
+        # cls=False (do not run angle classifier) — faster and avoids extra model loads
+        result = ocr.ocr(img_bgr, cls=False)
+    except Exception:
         _logger.exception("PaddleOCR failed during ocr() call")
         return []
 
